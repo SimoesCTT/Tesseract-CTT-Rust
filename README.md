@@ -92,3 +92,23 @@ See `LICENSE` and `LICENSING.md`.
 - [AERA OS](https://github.com/SimoesCTT/aera) — bare-metal Rust operating system
 - [Constantine](https://github.com/SimoesCTT/Constantine-Rust-Platform) — pure-Rust robotics platform
 - [ferrifirm](https://github.com/SimoesCTT/ferrifirm) — bare-metal x86-64 Rust firmware
+
+## Install
+
+### Build from source
+
+```sh
+git clone https://github.com/SimoesCTT/Tesseract-CTT-Rust.git
+cd Tesseract-CTT-Rust
+cargo build --release --locked
+./target/release/tesseract --help
+```
+
+### Packages
+
+Author-published Linux packages (dnf/zypper repository) are being set up at
+<https://github.com/SimoesCTT/packages>. These are published by the author
+directly; Linux distributions (including Fedora/Copr and openSUSE) may not
+package or redistribute this software without prior written permission, per
+the licence in `LICENSE` (see `LICENSING.md` where present). Individual use
+is permitted under that licence.
