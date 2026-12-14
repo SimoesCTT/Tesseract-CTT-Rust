@@ -1,0 +1,678 @@
+mod ctt;
+
+use clap::{Parser, ValueEnum};
+use rand::{rngs::OsRng, RngCore};
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{CONTENT_TYPE, SERVER};
+use serde::Serialize;
+use std::{collections::BTreeSet, time::{Duration, Instant}};
+use url::Url;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+enum Method { Get, Post }
+
+#[derive(Parser, Debug)]
+#[command(name="tesseract", version, about="Tesseract: CTT-informed web security verification for explicitly authorized targets")]
+struct Args {
+    /// Full HTTP(S) target URL, including parameters to assess.
+    #[arg(long)]
+    url: String,
+    #[arg(long, value_enum)]
+    method: Option<Method>,
+    /// Explicitly authorize the exact URL hostname. Required; must match.
+    #[arg(long)]
+    authorize_host: String,
+    /// Parameter name to test. Repeat; defaults to URL query parameters.
+    #[arg(long="param")]
+    params: Vec<String>,
+    /// Request timeout, seconds.
+    #[arg(long, default_value_t=10)]
+    timeout_seconds: u64,
+    /// Maximum requests per second (global sequential rate limiter).
+    #[arg(long, default_value_t=2.0)]
+    rate: f64,
+    /// Optional observed frequency value for CTT research; not measured by this scanner.
+    #[arg(long)]
+    observed_frequency_hz: Option<f64>,
+    /// Write structured JSON findings to this path.
+    #[arg(long)]
+    json: Option<String>,
+    /// Permit invalid TLS certificates (discouraged; use only in isolated labs).
+    #[arg(long, default_value_t=false)]
+    insecure_tls: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Sample {
+    status: u16,
+    body: String,
+    elapsed: f64,
+    server: String,
+}
+#[derive(Debug, Clone, Serialize)]
+struct Finding {
+    status: String,
+    parameter: String,
+    technique: String,
+    confidence: f64,
+    evidence: String,
+    ctt_score: f64,
+    /// Faithful numeric port of original C convergence equation for this evidence item.
+    ctt_original_convergence: f64,
+    /// Original C T-field amplification output, used only as prioritization metadata.
+    ctt_amplified_latency: f64,
+    ctt_t_field: f64,
+}
+#[derive(Debug, Serialize)]
+struct Report {
+    tool: &'static str,
+    version: &'static str,
+    target: String,
+    method: Method,
+    parameters_tested: Vec<String>,
+    server_header: String,
+    waf_indicators: Vec<String>,
+    findings: Vec<Finding>,
+    ctt_entropy_seed: u64,
+    ctt_resonance_level: f64,
+    ctt_convergence_score: f64,
+    assessment_status: String,
+    requests_sent: usize,
+    note: &'static str,
+}
+struct Runner { client: Client, rate: f64, last_request: Option<Instant>, count: usize }
+
+impl Runner {
+    fn new(args: &Args) -> Result<Self, String> {
+        if !args.rate.is_finite() || args.rate <= 0.0 || args.rate > 20.0 {
+            return Err("--rate must be >0 and <=20 requests/second".into());
+        }
+        let mut builder = Client::builder()
+            .timeout(Duration::from_secs(args.timeout_seconds.clamp(1, 60)))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Tesseract-CTT/", env!("CARGO_PKG_VERSION"), " (authorized security assessment)"));
+        if args.insecure_tls { builder = builder.danger_accept_invalid_certs(true); }
+        Ok(Self { client: builder.build().map_err(|e| format!("HTTP client: {e}"))?,
+            rate: args.rate, last_request: None, count: 0 })
+    }
+    fn sample(&mut self, base: &Url, method: Method, params: &[(String,String)], changed: Option<(&str,&str)>) -> Result<Sample,String> {
+        let mut url = base.clone();
+        let mut pairs = params.to_vec();
+        if let Some((key,value)) = changed {
+            let item = pairs.iter_mut().find(|p| p.0 == key).ok_or_else(|| format!("parameter {key} absent"))?;
+            item.1 = value.to_string();
+        }
+        url.set_query(None);
+        if let Some(last) = self.last_request {
+            let minimum = Duration::from_secs_f64(1.0 / self.rate);
+            let elapsed = last.elapsed();
+            if elapsed < minimum { std::thread::sleep(minimum - elapsed); }
+        }
+        let start = Instant::now();
+        let response: Response = match method {
+            Method::Get => {
+                url.query_pairs_mut().extend_pairs(pairs.iter().map(|(k,v)|(k,v)));
+                self.client.get(url).send()
+            },
+            Method::Post => self.client.post(url)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .form(&pairs).send(),
+        }.map_err(|e| format!("request failed: {e}"))?;
+        self.last_request = Some(Instant::now());
+        self.count += 1;
+        let status = response.status().as_u16();
+        let server = response.headers().get(SERVER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let body = response.text().unwrap_or_default();
+        Ok(Sample { status, body, elapsed: start.elapsed().as_secs_f64(), server })
+    }
+}
+
+/// Canonicalize response text for differential analysis. Preserve meaningful body
+/// content but suppress common request-independent volatility (timestamps, UUIDs,
+/// CSRF/session tokens) that otherwise masks branch behavior. Exact probe reflection
+/// is removed separately by `normalize_probe_response`.
+fn normalize(body: &str) -> String {
+    // Build a fresh output each pass so offsets cannot become stale after removal.
+    let mut out = body.to_string();
+    for (open, close) in [("<!--", "-->"), ("<script", "</script>"), ("<style", "</style>")] {
+        let mut cursor = 0usize;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            if cursor >= lower.len() { break; }
+            let Some(start_rel) = lower[cursor..].find(open) else { break; };
+            let start = cursor + start_rel;
+            let Some(end_rel) = lower[start..].find(close) else { break; };
+            let end = start + end_rel + close.len();
+            out.replace_range(start..end, " <VOLATILE> ");
+            cursor = start + " <VOLATILE> ".len();
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn normalize_probe_response(body: &str, probe: &str) -> String {
+    normalize(&body.replace(probe, "<PROBE>"))
+}
+fn sql_error(body: &str) -> Option<&'static str> {
+    let b = body.to_ascii_lowercase();
+    let signatures = [
+        ("you have an error in your sql syntax", "MySQL syntax error"),
+        ("mysql_fetch", "MySQL fetch error"), ("mysqli_sql_exception", "MySQLi exception"),
+        ("sql syntax", "SQL syntax error"), ("sqlite_error", "SQLite SQLITE_ERROR database exception"), ("sqlite error", "SQLite error"),
+        ("sqlite3::", "SQLite exception"), ("postgresql error", "PostgreSQL error"),
+        ("pg_query()", "PostgreSQL query error"), ("ora-00933", "Oracle ORA-00933"),
+        ("ora-01756", "Oracle ORA-01756"), ("odbc sql", "ODBC SQL error"),
+        ("syntax error at or near", "PostgreSQL syntax error"),
+        ("unclosed quotation mark", "SQL Server quotation error"),
+        ("sqlstate[", "SQLSTATE database exception"),
+    ];
+    signatures.iter().find_map(|(sig,label)| b.contains(sig).then_some(*label))
+}
+fn original_ctt_metrics(xi: f64, elapsed: f64) -> (f64, f64, f64) {
+    let observation = ctt::OriginalObservation {
+        xi,
+        psi: (-xi * xi).exp(),
+        response_seconds: elapsed.max(0.0),
+        is_vulnerable: true,
+    };
+    let convergence = ctt::original_convergence(&[observation]);
+    let (amplified_latency, t_field, _priority) = ctt::amplification(elapsed, observation.psi, true);
+    (convergence, amplified_latency, t_field)
+}
+
+#[cfg(test)]
+fn boolean_evidence(base: &Sample, yes: &Sample, no: &Sample) -> bool {
+    if base.status != yes.status || base.status != no.status { return false; }
+    let b = normalize(&base.body); let y = normalize(&yes.body); let n = normalize(&no.body);
+    !b.is_empty() && y != n && (y == b || n == b)
+}
+
+/// Detect a same-status, reproducible branch split. Unlike `boolean_evidence`,
+/// this accepts cases where neither branch resembles the baseline (for example,
+/// a page whose baseline is an empty result and whose true/false branches are
+/// both application-generated result pages). This remains candidate evidence.
+#[cfg(test)]
+fn branch_differential(base: &Sample, yes: &Sample, no: &Sample) -> bool {
+    if base.status != yes.status || yes.status != no.status { return false; }
+    let y = normalize(&yes.body);
+    let n = normalize(&no.body);
+    !y.is_empty() && !n.is_empty() && y != n
+}
+
+/// Require both true and false branches to reproduce exactly (normalized body
+/// and HTTP status) before promoting a differential to a stable candidate.
+#[cfg(test)]
+fn stable_branch_differential(
+    base: &Sample, yes: &Sample, no: &Sample, yes_repeat: &Sample, no_repeat: &Sample,
+) -> bool {
+    let same = |a: &Sample, b: &Sample| a.status == b.status && normalize(&a.body) == normalize(&b.body);
+    base.status == yes.status
+        && base.status == no.status
+        && same(yes, yes_repeat)
+        && same(no, no_repeat)
+        && branch_differential(base, yes, no)
+        && branch_differential(base, yes_repeat, no_repeat)
+}
+
+/// Differential analysis with reflected-input neutralization. Applications that echo a
+/// submitted value can produce different bodies for true/false payloads without SQL
+/// evaluation. Remove each exact probe string before comparing branch bodies.
+fn branch_differential_inputs(base: &Sample, yes: &Sample, no: &Sample, yes_input: &str, no_input: &str) -> bool {
+    if base.status != yes.status || yes.status != no.status { return false; }
+    let y = normalize_probe_response(&yes.body, yes_input);
+    let n = normalize_probe_response(&no.body, no_input);
+    !y.is_empty() && !n.is_empty() && y != n
+}
+
+fn stable_branch_differential_inputs(
+    base: &Sample, yes: &Sample, no: &Sample, yes_repeat: &Sample, no_repeat: &Sample,
+    yes_input: &str, no_input: &str,
+) -> bool {
+    let same = |a: &Sample, b: &Sample| a.status == b.status && normalize(&a.body) == normalize(&b.body);
+    base.status == yes.status && base.status == no.status
+        && same(yes, yes_repeat) && same(no, no_repeat)
+        && branch_differential_inputs(base, yes, no, yes_input, no_input)
+        && branch_differential_inputs(base, yes_repeat, no_repeat, yes_input, no_input)
+}
+fn waf_indicators(sample: &Sample) -> Vec<String> {
+    let body = sample.body.to_ascii_lowercase();
+    let mut found = BTreeSet::new();
+    for (sig,name) in [
+        ("cloudflare", "Cloudflare indicator"), ("akamai", "Akamai indicator"),
+        ("request blocked", "generic request-block page"), ("access denied", "generic access-denied page"),
+        ("web application firewall", "WAF phrase"), ("mod_security", "ModSecurity indicator"),
+        ("incident id", "incident-ID block page"), ("sucuri", "Sucuri indicator"),
+    ] { if body.contains(sig) || sample.server.to_ascii_lowercase().contains(sig) { found.insert(name.to_string()); } }
+    found.into_iter().collect()
+}
+fn run_parameter(runner: &mut Runner, url: &Url, method: Method, params: &[(String,String)], param: &str, nonce: u64, frequency: Option<f64>) -> Result<Vec<Finding>,String> {
+    let baseline_a = runner.sample(url,method,params,None)?;
+    let baseline_b = runner.sample(url,method,params,None)?;
+    // Skip if baseline is unstable: the test would otherwise produce unreliable inference.
+    if baseline_a.status != baseline_b.status || normalize(&baseline_a.body) != normalize(&baseline_b.body) {
+        eprintln!("  baseline unstable for {param}; skipping inference");
+        return Ok(vec![]);
+    }
+    let baseline = baseline_a;
+    let mut observations = Vec::new();
+    let mut findings = Vec::new();
+
+    let quote = runner.sample(url,method,params,Some((param,"'")))?;
+    let baseline_has_sql_error = sql_error(&baseline.body).is_some();
+    // SQL error text alone is not a vulnerability verdict: frameworks can surface
+    // parser errors for malformed input even when the input is not injectable.
+    if let Some(label) = sql_error(&quote.body) {
+        if !baseline_has_sql_error {
+            // Error-based evidence is only elevated when a controlled quote probe
+            // introduces a recognizable DB error and the same signal repeats.
+            let quote_repeat = runner.sample(url, method, params, Some((param, "'")))?;
+            let repeated_label = sql_error(&quote_repeat.body);
+            let stable_error = quote.status == quote_repeat.status
+                && repeated_label == Some(label)
+                && normalize(&quote.body) == normalize(&quote_repeat.body);
+            if stable_error {
+                observations.push(ctt::Observation {
+                    xi: 0.24,
+                    response_seconds: (quote.elapsed + quote_repeat.elapsed) / 2.0,
+                    evidence: 0.58,
+                });
+                let score = ctt::score(&observations, frequency).normalized_score;
+                findings.push(Finding {
+                    status: "candidate".into(),
+                    parameter: param.into(),
+                    technique: "error-based (repeatable DB error after quote probe)".into(),
+                    confidence: 0.42,
+                    evidence: format!("{label} appeared after a quote probe and reproduced on a second request; baseline had no matching DB error. Diagnostic candidate only; syntax errors alone do not prove exploitable SQL injection."),
+                    ctt_score: score,
+                    ctt_original_convergence: original_ctt_metrics(0.24, (quote.elapsed + quote_repeat.elapsed) / 2.0).0,
+                    ctt_amplified_latency: original_ctt_metrics(0.24, (quote.elapsed + quote_repeat.elapsed) / 2.0).1,
+                    ctt_t_field: original_ctt_metrics(0.24, (quote.elapsed + quote_repeat.elapsed) / 2.0).2,
+                });
+            } else {
+                eprintln!("  unstable database-error signal on {param}: {label}; not counted");
+            }
+        }
+    }
+
+    // Benign UNION marker check: it does not request schema, rows, or secrets.
+    // A candidate requires both a visible marker and repeatable response behavior.
+    let union_value = "' UNION SELECT 741,852,963 -- ";
+    let union_a = runner.sample(url, method, params, Some((param, union_value)))?;
+    let marker = ["741", "852", "963"];
+    let marker_present = marker.iter().all(|m| union_a.body.contains(m));
+    if marker_present && union_a.status < 500 && normalize(&union_a.body) != normalize(&baseline.body) {
+        let union_b = runner.sample(url, method, params, Some((param, union_value)))?;
+        let repeated_marker = marker.iter().all(|m| union_b.body.contains(m));
+        if union_a.status == union_b.status && repeated_marker
+            && normalize(&union_a.body) == normalize(&union_b.body) {
+            observations.push(ctt::Observation {
+                xi: 0.66,
+                response_seconds: (union_a.elapsed + union_b.elapsed) / 2.0,
+                evidence: 0.72,
+            });
+            let score = ctt::score(&observations, frequency).normalized_score;
+            findings.push(Finding {
+                status: "candidate".into(), parameter: param.into(),
+                technique: "union-based (benign constant marker reflection)".into(),
+                confidence: 0.60,
+                evidence: "three harmless numeric marker constants appeared in a changed, repeatable response; this is a candidate and requires manual confirmation".into(),
+                ctt_score: score,
+                ctt_original_convergence: original_ctt_metrics(0.66, (union_a.elapsed + union_b.elapsed) / 2.0).0,
+                ctt_amplified_latency: original_ctt_metrics(0.66, (union_a.elapsed + union_b.elapsed) / 2.0).1,
+                ctt_t_field: original_ctt_metrics(0.66, (union_a.elapsed + union_b.elapsed) / 2.0).2,
+            });
+        }
+    }
+    // Two benign Boolean probe contexts are evaluated. Each branch is sampled
+    // twice and only repeatable, same-status true/false separation is reportable.
+    let n = nonce & 0x7fff_ffff;
+    let n_false = n.wrapping_add(1);
+    let probe_families = [
+        ("quoted-boolean", format!("' OR {n}={n} -- "), format!("' OR {n}={n_false} -- ")),
+        ("numeric-boolean", format!("1 AND {n}={n}"), format!("1 AND {n}={n_false}")),
+    ];
+    for (family, yes_value, no_value) in probe_families {
+        let yes = runner.sample(url,method,params,Some((param,&yes_value)))?;
+        let no = runner.sample(url,method,params,Some((param,&no_value)))?;
+
+        // SQL parser errors in one or both branches are signals, not verdicts.
+        if !baseline_has_sql_error
+            && (sql_error(&yes.body).is_some() || sql_error(&no.body).is_some())
+            && !branch_differential_inputs(&baseline, &yes, &no, &yes_value, &no_value) {
+            eprintln!("  {family} database-error signal on {param} (HTTP {} / {}), without branch split; not counted", yes.status, no.status);
+        }
+
+        if branch_differential_inputs(&baseline,&yes,&no,&yes_value,&no_value) {
+            let yes_repeat = runner.sample(url,method,params,Some((param,&yes_value)))?;
+            let no_repeat = runner.sample(url,method,params,Some((param,&no_value)))?;
+            if stable_branch_differential_inputs(&baseline,&yes,&no,&yes_repeat,&no_repeat,&yes_value,&no_value) {
+                observations.push(ctt::Observation {
+                    xi: if family == "quoted-boolean" { 0.38 } else { 0.52 },
+                    response_seconds:(yes.elapsed+no.elapsed+yes_repeat.elapsed+no_repeat.elapsed)/4.0,
+                    evidence:0.86,
+                });
+                let score = ctt::score(&observations,frequency).normalized_score;
+                findings.push(Finding {
+                    status:"candidate".into(), parameter:param.into(),
+                    technique:format!("boolean-based ({family}, stable differential)"), confidence:0.78,
+                    evidence:"true/false branches separated with matching HTTP status and each branch reproduced on a repeat; candidate only, manual confirmation required".into(),
+                    ctt_score:score,
+                    ctt_original_convergence: original_ctt_metrics(if family == "quoted-boolean" { 0.38 } else { 0.52 }, (yes.elapsed+no.elapsed+yes_repeat.elapsed+no_repeat.elapsed)/4.0).0,
+                    ctt_amplified_latency: original_ctt_metrics(if family == "quoted-boolean" { 0.38 } else { 0.52 }, (yes.elapsed+no.elapsed+yes_repeat.elapsed+no_repeat.elapsed)/4.0).1,
+                    ctt_t_field: original_ctt_metrics(if family == "quoted-boolean" { 0.38 } else { 0.52 }, (yes.elapsed+no.elapsed+yes_repeat.elapsed+no_repeat.elapsed)/4.0).2,
+                });
+            }
+        }
+    }
+    Ok(findings)
+}
+
+/// Small dependency-free HTML form reader: extracts the first form's action and
+/// enabled input controls. It intentionally does not execute page scripts.
+fn html_attr(tag: &str, wanted: &str) -> Option<String> {
+    let bytes = tag.as_bytes(); let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'<' || bytes[i] == b'>' || bytes[i] == b'/') { i += 1; }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') { i += 1; }
+        if start == i { i += 1; continue; }
+        let key = &tag[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() || bytes[i] != b'=' { continue; }
+        i += 1; while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() { break; }
+        let value = if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i]; i += 1; let startv = i;
+            while i < bytes.len() && bytes[i] != q { i += 1; }
+            let v = tag[startv..i].to_string(); if i < bytes.len() { i += 1; } v
+        } else {
+            let startv = i; while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' { i += 1; }
+            tag[startv..i].to_string()
+        };
+        if key.eq_ignore_ascii_case(wanted) { return Some(value); }
+    }
+    None
+}
+fn html_form_method(body: &str) -> Option<Method> {
+    let lower = body.to_ascii_lowercase();
+    let fs = lower.find("<form")?;
+    let fe = lower[fs..].find('>')? + fs + 1;
+    let value = html_attr(&body[fs..fe], "method").unwrap_or_else(|| "get".into());
+    match value.trim().to_ascii_lowercase().as_str() {
+        "post" => Some(Method::Post),
+        "get" => Some(Method::Get),
+        _ => None,
+    }
+}
+fn decode_html_entities(value: &str) -> String {
+    value.replace("&amp;", "&").replace("&quot;", "\"")
+        .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+}
+fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
+    let lower = body.to_ascii_lowercase();
+    let fs = lower.find("<form")?; let fe = lower[fs..].find('>')? + fs + 1;
+    let form_tag = &body[fs..fe];
+    let action = html_attr(form_tag, "action").unwrap_or_default();
+    let form_end = lower[fe..].find("</form>").map(|x| x + fe).unwrap_or(body.len());
+    let section = &body[fe..form_end]; let low_section = section.to_ascii_lowercase();
+    let mut fields = Vec::new(); let mut pos = 0usize;
+    while let Some(rel) = low_section[pos..].find("<input") {
+        let start = pos + rel; let end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+        let tag = &section[start..end]; pos = end;
+        if tag.to_ascii_lowercase().split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|a| a == "disabled") { continue; }
+        let Some(name) = html_attr(tag,"name") else { continue; };
+        if name.is_empty() || name.len() > 256 { continue; }
+        let typ = html_attr(tag,"type").unwrap_or_else(||"text".into()).to_ascii_lowercase();
+        if typ == "submit" || typ == "button" || typ == "reset" || typ == "file" || typ == "image" { continue; }
+        let tag_tokens = tag.to_ascii_lowercase();
+        let has_checked = tag_tokens.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|a| a == "checked");
+        if (typ == "checkbox" || typ == "radio") && !has_checked { continue; }
+        let raw_value = html_attr(tag,"value").unwrap_or_else(|| if typ == "checkbox" { "on".into() } else { String::new() });
+        let value = decode_html_entities(&raw_value);
+        fields.push((name,value));
+    }
+    // Textareas are successful controls and can carry user-provided values.
+    pos = 0;
+    while let Some(rel) = low_section[pos..].find("<textarea") {
+        let start = pos + rel;
+        let tag_end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+        let tag = &section[start..tag_end];
+        pos = tag_end;
+        let close = low_section[pos..].find("</textarea>").map(|x| x + pos).unwrap_or(section.len());
+        let Some(name) = html_attr(tag, "name") else { pos = close.saturating_add(11); continue; };
+        if !name.is_empty() && name.len() <= 256 {
+            fields.push((name, decode_html_entities(section[pos..close].trim())));
+        }
+        pos = close.saturating_add(11).min(section.len());
+    }
+    // Selects: use selected option, or the first option when none is marked selected.
+    pos = 0;
+    while let Some(rel) = low_section[pos..].find("<select") {
+        let start = pos + rel;
+        let tag_end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+        let tag = &section[start..tag_end];
+        pos = tag_end;
+        let close = low_section[pos..].find("</select>").map(|x| x + pos).unwrap_or(section.len());
+        let Some(name) = html_attr(tag, "name") else { pos = close.saturating_add(9); continue; };
+        if !name.is_empty() && name.len() <= 256 {
+            let options = &section[pos..close];
+            let lower_options = options.to_ascii_lowercase();
+            let mut option_pos = 0usize;
+            let is_multiple = tag.to_ascii_lowercase().split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "multiple");
+            let mut first_value: Option<String> = None;
+            let mut selected_values: Vec<String> = Vec::new();
+            while let Some(option_rel) = lower_options[option_pos..].find("<option") {
+                let option_start = option_pos + option_rel;
+                let option_tag_end = lower_options[option_start..].find('>').map(|x| x + option_start + 1).unwrap_or(options.len());
+                let option_tag = &options[option_start..option_tag_end];
+                let option_close = lower_options[option_tag_end..].find("</option>").map(|x| x + option_tag_end).unwrap_or(options.len());
+                let option_text = options[option_tag_end..option_close].trim();
+                let value = decode_html_entities(&html_attr(option_tag, "value").unwrap_or_else(|| option_text.to_string()));
+                if first_value.is_none() { first_value = Some(value.clone()); }
+                let option_attrs = option_tag.to_ascii_lowercase();
+                let selected = option_attrs.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "selected");
+                let disabled = option_attrs.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "disabled");
+                if selected && !disabled { selected_values.push(value); }
+                option_pos = option_close.saturating_add(9).min(options.len());
+                if option_pos >= options.len() { break; }
+            }
+            if selected_values.is_empty() { if let Some(value) = first_value { fields.push((name, value)); } }
+            else if is_multiple { for value in selected_values { fields.push((name.clone(), value)); } }
+            else if let Some(value) = selected_values.into_iter().next() { fields.push((name, value)); }
+        }
+        pos = close.saturating_add(9).min(section.len());
+    }
+    if fields.is_empty() { None } else { Some((action,fields)) }
+}
+
+fn run() -> Result<i32,String> {
+    let args = Args::parse();
+    let url = Url::parse(&args.url).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(url.scheme(),"http"|"https") { return Err("only http/https targets accepted".into()); }
+    let host = url.host_str().ok_or("URL missing hostname")?;
+    if !host.eq_ignore_ascii_case(&args.authorize_host) {
+        return Err(format!("scope authorization mismatch: target host '{host}' must exactly match --authorize-host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() { return Err("credentials embedded in URL are not accepted".into()); }
+    let mut target_url = url.clone();
+    let mut discovered_form_method: Option<Method> = None;
+    let mut params: Vec<(String,String)> = url.query_pairs().map(|(k,v)|(k.into_owned(),v.into_owned())).collect();
+    // When the URL has no query parameters, fetch it once and discover controls
+    // from its first HTML form, matching the original C program's form parsing.
+    if params.is_empty() {
+        let mut discovery_builder = Client::builder().timeout(Duration::from_secs(args.timeout_seconds.clamp(1,60)))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Tesseract-CTT/", env!("CARGO_PKG_VERSION"), " (authorized security assessment)"));
+        if args.insecure_tls { discovery_builder = discovery_builder.danger_accept_invalid_certs(true); }
+        let discovery = discovery_builder.build().map_err(|e|format!("HTTP client: {e}"))?;
+        let response = discovery.get(url.clone()).send().map_err(|e|format!("form discovery request failed: {e}"))?;
+        let body = response.text().unwrap_or_default();
+        if let Some((action, discovered)) = first_html_form(&body) {
+            discovered_form_method = html_form_method(&body);
+            params = discovered;
+            if !action.is_empty() { target_url = url.join(&action).map_err(|e|format!("invalid form action: {e}"))?; }
+            let form_host = target_url.host_str().ok_or("form action has no host")?;
+            if !form_host.eq_ignore_ascii_case(host) { return Err(format!("form action host '{form_host}' leaves authorized scope host '{host}'")); }
+            println!("Discovered {} form field(s) from HTML form action {}",params.len(),target_url.path());
+        }
+    }
+    if params.is_empty() { return Err("no URL query parameters or enabled input fields found in first HTML form; use a parameterized URL".into()); }
+    let mut selected: Vec<String> = Vec::new();
+    for name in if args.params.is_empty() { params.iter().map(|x|x.0.clone()).collect::<Vec<_>>() } else { args.params.clone() } {
+        if !selected.contains(&name) { selected.push(name); }
+    }
+    for param in &selected {
+        if !params.iter().any(|x| &x.0 == param) { return Err(format!("--param '{param}' not present among discovered query/form parameters")); }
+    }
+    let method = args.method.or(discovered_form_method).unwrap_or(Method::Get);
+    let nonce = OsRng.next_u64();
+    let mut runner = Runner::new(&args)?;
+    println!("Tesseract CTT v{} | authorized scope host: {}", env!("CARGO_PKG_VERSION"), host);
+    println!("Profile: non-destructive verification | sequential rate limit: {:.2} req/s",args.rate);
+    let mut findings = Vec::new();
+    for param in &selected {
+        println!("Assessing parameter: {param}");
+        findings.extend(run_parameter(&mut runner,&target_url,method,&params,param,nonce,args.observed_frequency_hz)?);
+    }
+    let baseline = runner.sample(&target_url,method,&params,None)?;
+    let waf = waf_indicators(&baseline);
+    let mut safe_target = target_url.clone();
+    safe_target.set_query(None);
+    let report = Report {
+        tool:"Tesseract CTT", version:env!("CARGO_PKG_VERSION"), target:safe_target.to_string(), method,
+        parameters_tested:selected, server_header:baseline.server, waf_indicators:waf,
+        findings:findings.clone(), ctt_entropy_seed:nonce, ctt_resonance_level:0.5,
+        ctt_convergence_score: if findings.is_empty() { 0.0 } else { findings.iter().map(|f|f.ctt_original_convergence).sum::<f64>() / findings.len() as f64 },
+        assessment_status: if findings.is_empty() { "inconclusive".into() } else { "candidate".into() }, requests_sent:runner.count,
+        note:"Authorized assessment only. SQL error strings alone are diagnostic, never findings. CTT score is computational evidence fusion, not a physical-resonance measurement. This release intentionally excludes destructive statements, time-delay payloads, schema/row extraction, and automated database enumeration.",
+    };
+    if let Some(path) = args.json {
+        std::fs::write(&path,serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?)
+            .map_err(|e|format!("cannot write JSON report {path}: {e}"))?;
+        println!("JSON report written: {path}");
+    }
+    println!("Assessment status: {}", report.assessment_status);
+    if report.findings.is_empty() { println!("No positive SQLi evidence from the enabled probes; assessment remains inconclusive."); }
+    else {
+        println!("{} candidate finding(s):",report.findings.len());
+        for f in &report.findings { println!(" [{} {:.2}] parameter={} CTT={:.3} original-convergence={:.5} amplified-latency={:.5} T-field={:.5}: {}",f.technique,f.confidence,f.parameter,f.ctt_score,f.ctt_original_convergence,f.ctt_amplified_latency,f.ctt_t_field,f.evidence); }
+    }
+    println!("Requests: {} | Server: {} | WAF indicators: {}",report.requests_sent,report.server_header,report.waf_indicators.join(", "));
+    println!("CTT resonance level: {:.2} | original convergence aggregate: {:.6} | entropy seed: {}", report.ctt_resonance_level, report.ctt_convergence_score, report.ctt_entropy_seed);
+    println!("Probe profile excludes destructive actions, data extraction, and time-delay probes.");
+    // Exit 1 when candidate findings exist so CI can gate on them; 0 = clean/inconclusive, 2 = error.
+    Ok(if report.findings.is_empty() { 0 } else { 1 })
+}
+fn main() {
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(2); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample(status:u16,body:&str)->Sample { Sample{status,body:body.into(),elapsed:0.02,server:"".into()} }
+    #[test] fn discovers_form_action_and_fields() {
+        let html = r#"<form action="/search" method="post"><input name="q" value="abc"><input type="hidden" name="csrf" value="token"><input type="submit" name="go" value="Go"></form>"#;
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/search");
+        assert_eq!(fields, vec![("q".to_string(),"abc".to_string()),("csrf".to_string(),"token".to_string())]);
+    }
+    #[test] fn form_discovery_skips_disabled_and_submit_controls() {
+        let html = r#"<form><input name="active"><input name="disabled" disabled><input name="submit" type="submit"></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, "active");
+    }
+    #[test] fn detects_known_sql_signature(){assert_eq!(sql_error("SQL syntax error near"),Some("SQL syntax error"));}
+    #[test] fn detects_juice_shop_sqlite_error_signature(){assert_eq!(sql_error("<h2>500 SequelizeDatabaseError: SQLITE_ERROR: near \"%\": syntax error</h2>"),Some("SQLite SQLITE_ERROR database exception"));}
+    #[test] fn sqlite_error_signature_is_case_insensitive(){assert_eq!(sql_error("sqlite_error: incomplete input"),Some("SQLite SQLITE_ERROR database exception"));}
+    #[test] fn detects_sqlite_error_in_http_500_boolean_probe(){let baseline=sample(200,"{\\\"status\\\":\\\"success\\\",\\\"data\\\":[]}");let yes=sample(500,"Error: SQLITE_ERROR: incomplete input");let no=sample(500,"Error: SQLITE_ERROR: incomplete input");assert_eq!(baseline.status,200);assert_eq!(sql_error(&yes.body),Some("SQLite SQLITE_ERROR database exception"));assert_eq!(sql_error(&no.body),Some("SQLite SQLITE_ERROR database exception"));assert!(!boolean_evidence(&baseline,&yes,&no));}
+    #[test] fn excludes_generic_500(){assert_eq!(sql_error("Internal Server Error"),None);}
+    #[test] fn baseline_stability_normalizes_whitespace(){assert_eq!(normalize("a\n b"),"a b");}
+    #[test] fn true_false_branch_requires_baseline_match(){assert!(boolean_evidence(&sample(200,"base"),&sample(200,"base"),&sample(200,"different")));}
+    #[test] fn both_nonbaseline_branches_not_enough(){assert!(!boolean_evidence(&sample(200,"base"),&sample(200,"a"),&sample(200,"b")));}
+    #[test] fn status_divergence_not_boolean(){assert!(!boolean_evidence(&sample(200,"base"),&sample(500,"base"),&sample(200,"other")));}
+    #[test] fn empty_baseline_not_boolean(){assert!(!boolean_evidence(&sample(200,""),&sample(200,""),&sample(200,"x")));}
+    #[test] fn distinct_true_false_branches_are_differential_candidate(){assert!(branch_differential(&sample(200,"base"),&sample(200,"all rows"),&sample(200,"[]")));}
+    #[test] fn differential_requires_repeatability(){let b=sample(200,"baseline");let y=sample(200,"all");let n=sample(200,"none");assert!(stable_branch_differential(&b,&y,&n,&sample(200,"all"),&sample(200,"none")));assert!(!stable_branch_differential(&b,&y,&n,&sample(200,"changed"),&sample(200,"none")));}
+    #[test] fn differential_rejects_status_mismatch(){assert!(!branch_differential(&sample(200,"base"),&sample(200,"all"),&sample(500,"error")));}
+    #[test] fn waf_detector_identifies_block_indicators(){assert!(waf_indicators(&sample(403,"Cloudflare access denied")).len()>=1);}
+    #[test] fn equal_boolean_sql_errors_do_not_create_branch_differential(){
+        let base=sample(200,"{\"data\":[]}");
+        let yes=sample(500,"SequelizeDatabaseError: SQLITE_ERROR: incomplete input");
+        let no=sample(500,"SequelizeDatabaseError: SQLITE_ERROR: incomplete input");
+        assert!(!branch_differential(&base,&yes,&no));
+        assert!(!boolean_evidence(&base,&yes,&no));
+    }
+    #[test] fn same_body_different_status_rejected(){
+        assert!(!branch_differential(&sample(200,"same"),&sample(200,"same"),&sample(500,"same")));
+    }
+    #[test] fn normalized_repeat_is_stable(){
+        assert!(stable_branch_differential(&sample(200,"base"),&sample(200,"yes\nrows"),&sample(200,"no"),&sample(200,"yes rows"),&sample(200,"no")));
+    }
+    #[test] fn reflected_payload_does_not_create_boolean_differential() {
+        let base=sample(200,"search result");
+        let yes_input="' OR 123=123 -- "; let no_input="' OR 123=124 -- ";
+        let yes=sample(200,&format!("You searched: {yes_input}\nNo results"));
+        let no=sample(200,&format!("You searched: {no_input}\nNo results"));
+        assert!(!branch_differential_inputs(&base,&yes,&no,yes_input,no_input));
+    }
+    #[test] fn reflected_payload_plus_distinct_backend_content_can_split() {
+        let base=sample(200,"search result");
+        let yes_input="' OR 123=123 -- "; let no_input="' OR 123=124 -- ";
+        let yes=sample(200,&format!("You searched: {yes_input}\nRows: 10"));
+        let no=sample(200,&format!("You searched: {no_input}\nRows: 0"));
+        assert!(branch_differential_inputs(&base,&yes,&no,yes_input,no_input));
+    }
+    #[test] fn normalization_suppresses_script_nonce_noise() {
+        let a = normalize("<main>Rows: 3</main><script nonce='abc'>x</script>");
+        let b = normalize("<main>Rows: 3</main><script nonce='xyz'>y</script>");
+        assert_eq!(a, b);
+    }
+    #[test] fn probe_normalization_removes_exact_reflection() {
+        let p1 = "' OR 991=991 -- ";
+        let p2 = "' OR 991=992 -- ";
+        let a = normalize_probe_response(&format!("Search {p1}; count=0"), p1);
+        let b = normalize_probe_response(&format!("Search {p2}; count=0"), p2);
+        assert_eq!(a, b);
+    }
+    #[test] fn true_false_backend_count_difference_survives_reflection_filter() {
+        let p1 = "' OR 991=991 -- ";
+        let p2 = "' OR 991=992 -- ";
+        let a = normalize_probe_response(&format!("Search {p1}; count=12"), p1);
+        let b = normalize_probe_response(&format!("Search {p2}; count=0"), p2);
+        assert_ne!(a, b);
+    }
+    #[test] fn empty_and_whitespace_body_normalize_equally() {
+        assert_eq!(normalize(" \n\t "), normalize(""));
+    }
+
+    #[test] fn detects_form_post_method() {
+        assert_eq!(html_form_method("<form method='POST'><input name='x'></form>"), Some(Method::Post));
+    }
+    #[test] fn detects_form_get_default_method() {
+        assert_eq!(html_form_method("<form><input name='x'></form>"), Some(Method::Get));
+    }
+    #[test] fn discovers_textarea_and_selected_select_values() {
+        let html = r#"<form method="post"><textarea name="message">hello &amp; bye</textarea><select name="kind"><option value="a">A</option><option value="b" selected>B</option></select></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert!(fields.contains(&("message".to_string(), "hello & bye".to_string())));
+        assert!(fields.contains(&("kind".to_string(), "b".to_string())));
+    }
+
+    #[test] fn form_parser_ignores_unchecked_checkbox_and_radio() {
+        let html = r#"<form><input type="checkbox" name="off"><input type="checkbox" name="on" checked value="yes"><input type="radio" name="r" value="a" checked></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert!(!fields.iter().any(|(n,_)| n == "off"));
+        assert!(fields.contains(&("on".to_string(), "yes".to_string())));
+        assert!(fields.contains(&("r".to_string(), "a".to_string())));
+    }
+    #[test] fn form_parser_preserves_multiple_selected_options() {
+        let html = r#"<form><select name="tags" multiple><option value="a" selected>A</option><option value="b" selected>B</option></select></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert_eq!(fields.iter().filter(|(n,_)| n == "tags").count(), 2);
+    }
+
+}

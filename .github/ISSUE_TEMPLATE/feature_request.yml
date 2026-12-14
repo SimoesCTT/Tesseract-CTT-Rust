@@ -1,0 +1,8 @@
+name: Feature request
+description: Suggest an improvement within the non-destructive profile
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: Proposal, description: Note that destructive probes, extraction, and enumeration are deliberately out of scope. }
+    validations: { required: true }

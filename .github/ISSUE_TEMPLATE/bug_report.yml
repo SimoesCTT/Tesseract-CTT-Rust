@@ -1,0 +1,8 @@
+name: Bug report
+description: Something in Tesseract CTT misbehaves
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: Include command line (redact target credentials), expected vs actual behaviour, and version (`tesseract --version`). Only report targets you are authorized to assess. }
+    validations: { required: true }
