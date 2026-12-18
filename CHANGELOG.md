@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.2 — database-error fingerprint corpus
+
+- Database-error fingerprinting expanded from 15 substring signatures to
+  54 phrase signatures plus two pattern fingerprints (any Oracle
+  `ORA-NNNNN` code and a well-formed `SQLSTATE[XXXXX]` class), covering
+  MySQL/MariaDB, PostgreSQL, SQLite, SQL Server/Access, Oracle, Sybase,
+  DB2, Informix, Firebird, H2, Derby, and HSQLDB. Entries are ordered
+  most-specific first, so a body matching several is labelled by the
+  actual DBMS rather than a generic JDBC/ODBC/SQLSTATE wrapper.
+- Signatures narrowed to error-shaped phrases: bare `sql syntax`,
+  `sqlite error`, and `postgresql error` no longer match documentation
+  or marketing pages that merely mention a database.
+- Lab corpus tests: 33 realistic leaked-error bodies fingerprinted with
+  the expected DBMS label; 14 benign pages (tutorials, error-code docs,
+  generic 500s) produce zero fingerprints. 44 tests total.
+- A fingerprint remains diagnostic evidence only: a candidate still
+  requires a clean baseline and a reproduced signal.
+
 ## 0.6.1 — first verified build
 
 - First release actually compiled and tested with Cargo (the 0.6.0 bundle

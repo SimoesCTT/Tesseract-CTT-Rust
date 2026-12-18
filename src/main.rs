@@ -152,20 +152,114 @@ fn normalize(body: &str) -> String {
 fn normalize_probe_response(body: &str, probe: &str) -> String {
     normalize(&body.replace(probe, "<PROBE>"))
 }
+/// Database-error fingerprints, most specific first: a body matching several
+/// signatures is labelled by the earliest entry, so DBMS-specific phrases
+/// precede generic ones ("sql syntax error", ODBC/JDBC wrappers). Signatures
+/// are deliberately phrase-shaped (not bare product names) so documentation or
+/// marketing pages that merely mention a database do not match; the lab
+/// corpus tests measure this against benign pages. Matching is
+/// case-insensitive. A match is diagnostic evidence only, never a finding by
+/// itself: callers additionally require the baseline to be clean and the
+/// signal to reproduce.
+const SQL_ERROR_SIGNATURES: &[(&str, &str)] = &[
+    // MySQL / MariaDB
+    ("you have an error in your sql syntax", "MySQL syntax error"),
+    ("check the manual that corresponds to your mysql server version", "MySQL syntax error"),
+    ("check the manual that corresponds to your mariadb server version", "MariaDB syntax error"),
+    ("mysqli_sql_exception", "MySQLi exception"),
+    ("mysql_fetch", "MySQL fetch error"),
+    ("mysqli_query", "MySQLi query error"),
+    ("warning: mysql_", "MySQL PHP warning"),
+    ("mysql_num_rows", "MySQL result error"),
+    ("unknown column '", "MySQL unknown column"),
+    // PostgreSQL
+    ("syntax error at or near", "PostgreSQL syntax error"),
+    ("unterminated quoted string at or near", "PostgreSQL unterminated string"),
+    ("invalid input syntax for", "PostgreSQL invalid input syntax"),
+    ("org.postgresql.util.psqlexception", "PostgreSQL JDBC exception"),
+    ("npgsql.", "PostgreSQL Npgsql exception"),
+    ("pg_query()", "PostgreSQL query error"),
+    ("pg_exec", "PostgreSQL query error"),
+    ("psql: error", "PostgreSQL psql error"),
+    ("postgresql error:", "PostgreSQL error"),
+    // SQLite
+    ("sqlite_error", "SQLite SQLITE_ERROR database exception"),
+    ("sqlite3::", "SQLite exception"),
+    ("sqlite error:", "SQLite error"),
+    ("unrecognized token:", "SQLite unrecognized token"),
+    ("no such column:", "SQLite no such column"),
+    ("no such table:", "SQLite no such table"),
+    // Sybase (vendor wrapper precedes the generic syntax phrases below,
+    // which Sybase ASE messages also contain)
+    ("sybase message", "Sybase error"),
+    ("adaptive server enterprise", "Sybase ASE error"),
+    // Microsoft SQL Server / Access
+    ("unclosed quotation mark", "SQL Server quotation error"),
+    ("incorrect syntax near", "SQL Server syntax error"),
+    ("conversion failed when converting", "SQL Server conversion error"),
+    ("system.data.sqlclient.sqlexception", "SQL Server SqlClient exception"),
+    ("microsoft ole db provider for sql server", "SQL Server OLE DB error"),
+    ("odbc sql server driver", "SQL Server ODBC driver error"),
+    ("sql server native client", "SQL Server native client error"),
+    ("microsoft jet database engine", "MS Access Jet database error"),
+    ("microsoft access driver", "MS Access driver error"),
+    // Oracle (specific codes here; any other ORA-NNNNN via pattern below)
+    ("ora-00933", "Oracle ORA-00933"),
+    ("ora-01756", "Oracle ORA-01756"),
+    ("ora-00942", "Oracle ORA-00942"),
+    ("ora-00904", "Oracle ORA-00904"),
+    ("ora-01722", "Oracle ORA-01722"),
+    ("quoted string not properly terminated", "Oracle unterminated string"),
+    // Other DBMS engines
+    ("db2 sql error", "DB2 SQL error"),
+    ("com.ibm.db2", "DB2 JDBC exception"),
+    ("com.informix", "Informix JDBC exception"),
+    ("informix odbc", "Informix ODBC error"),
+    ("dynamic sql error", "Firebird dynamic SQL error"),
+    ("isc error code", "Firebird ISC error"),
+    ("org.h2.jdbc", "H2 JDBC exception"),
+    ("org.apache.derby", "Derby JDBC exception"),
+    ("org.hsqldb", "HSQLDB JDBC exception"),
+    // Generic wrappers last: they say a database errored, not which one.
+    ("java.sql.sqlexception", "JDBC SQLException"),
+    ("pdoexception", "PDO database exception"),
+    ("odbc sql", "ODBC SQL error"),
+    ("sql syntax error", "SQL syntax error"),
+];
+
 fn sql_error(body: &str) -> Option<&'static str> {
     let b = body.to_ascii_lowercase();
-    let signatures = [
-        ("you have an error in your sql syntax", "MySQL syntax error"),
-        ("mysql_fetch", "MySQL fetch error"), ("mysqli_sql_exception", "MySQLi exception"),
-        ("sql syntax", "SQL syntax error"), ("sqlite_error", "SQLite SQLITE_ERROR database exception"), ("sqlite error", "SQLite error"),
-        ("sqlite3::", "SQLite exception"), ("postgresql error", "PostgreSQL error"),
-        ("pg_query()", "PostgreSQL query error"), ("ora-00933", "Oracle ORA-00933"),
-        ("ora-01756", "Oracle ORA-01756"), ("odbc sql", "ODBC SQL error"),
-        ("syntax error at or near", "PostgreSQL syntax error"),
-        ("unclosed quotation mark", "SQL Server quotation error"),
-        ("sqlstate[", "SQLSTATE database exception"),
-    ];
-    signatures.iter().find_map(|(sig,label)| b.contains(sig).then_some(*label))
+    if let Some(label) = SQL_ERROR_SIGNATURES.iter()
+        .find_map(|(sig, label)| b.contains(sig).then_some(*label)) {
+        return Some(label);
+    }
+    // Pattern fingerprints a substring table cannot express: any Oracle
+    // ORA-NNNNN code, and a well-formed SQLSTATE[XXXXX] class. Both require
+    // the full code shape, so prose mentioning "ORA-" or "SQLSTATE" alone
+    // does not match.
+    if contains_code(&b, "ora-", 5, |c| c.is_ascii_digit()) {
+        return Some("Oracle ORA error code");
+    }
+    let bytes = b.as_bytes();
+    if b.match_indices("sqlstate[").any(|(i, _)| {
+        let code = i + "sqlstate[".len();
+        bytes.len() > code + 5
+            && bytes[code..code + 5].iter().all(|c| c.is_ascii_alphanumeric())
+            && bytes[code + 5] == b']'
+    }) {
+        return Some("SQLSTATE database exception");
+    }
+    None
+}
+
+/// True when `prefix` occurs followed by exactly `width` bytes all satisfying
+/// `ok` (the byte after the code, if any, is not checked here).
+fn contains_code(body: &str, prefix: &str, width: usize, ok: impl Fn(u8) -> bool) -> bool {
+    let bytes = body.as_bytes();
+    body.match_indices(prefix).any(|(i, _)| {
+        let start = i + prefix.len();
+        bytes.len() >= start + width && bytes[start..start + width].iter().all(|&c| ok(c))
+    })
 }
 fn original_ctt_metrics(xi: f64, elapsed: f64) -> (f64, f64, f64) {
     let observation = ctt::OriginalObservation {
@@ -673,6 +767,99 @@ mod tests {
         let html = r#"<form><select name="tags" multiple><option value="a" selected>A</option><option value="b" selected>B</option></select></form>"#;
         let (_, fields) = first_html_form(html).unwrap();
         assert_eq!(fields.iter().filter(|(n,_)| n == "tags").count(), 2);
+    }
+
+    /// Lab corpus of realistic leaked database errors (paraphrased from the
+    /// standard message shapes each engine/driver emits). Every entry must be
+    /// fingerprinted with the expected DBMS label.
+    #[test] fn lab_corpus_database_errors_are_fingerprinted() {
+        let corpus: &[(&str, &str)] = &[
+            ("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ''' at line 1", "MySQL syntax error"),
+            ("check the manual that corresponds to your MariaDB server version for the right syntax to use", "MariaDB syntax error"),
+            ("Warning: mysql_fetch_array() expects parameter 1 to be resource", "MySQL fetch error"),
+            ("Fatal error: Uncaught mysqli_sql_exception: Table 'shop.orders' doesn't exist", "MySQLi exception"),
+            ("Unknown column 'usrname' in 'where clause'", "MySQL unknown column"),
+            ("ERROR: syntax error at or near \"'\" at character 42", "PostgreSQL syntax error"),
+            ("ERROR: unterminated quoted string at or near \"'abc\"", "PostgreSQL unterminated string"),
+            ("ERROR: invalid input syntax for type integer: \"1'\"", "PostgreSQL invalid input syntax"),
+            ("org.postgresql.util.PSQLException: ERROR: relation \"users\" does not exist", "PostgreSQL JDBC exception"),
+            ("Npgsql.PostgresException: 42601: syntax error", "PostgreSQL Npgsql exception"),
+            ("Warning: pg_query(): Query failed: ERROR: column \"x\" does not exist", "PostgreSQL query error"),
+            ("SequelizeDatabaseError: SQLITE_ERROR: near \"%\": syntax error", "SQLite SQLITE_ERROR database exception"),
+            ("SQLite3::query(): Unable to prepare statement: 1, unrecognized token: \"'\"", "SQLite exception"),
+            ("Error: unrecognized token: \"'\" in statement", "SQLite unrecognized token"),
+            ("no such column: password_hash", "SQLite no such column"),
+            ("Unclosed quotation mark after the character string ''.", "SQL Server quotation error"),
+            ("Incorrect syntax near the keyword 'UNION'.", "SQL Server syntax error"),
+            ("Conversion failed when converting the varchar value 'x' to data type int.", "SQL Server conversion error"),
+            ("System.Data.SqlClient.SqlException: Invalid column name 'foo'.", "SQL Server SqlClient exception"),
+            ("Microsoft OLE DB Provider for SQL Server error '80040e14'", "SQL Server OLE DB error"),
+            ("ORA-00933: SQL command not properly ended", "Oracle ORA-00933"),
+            ("ORA-01756: quoted string not properly terminated", "Oracle ORA-01756"),
+            ("ORA-00942: table or view does not exist", "Oracle ORA-00942"),
+            ("ORA-12899: value too large for column", "Oracle ORA error code"),
+            ("DB2 SQL Error: SQLCODE=-104, SQLSTATE=42601", "DB2 SQL error"),
+            ("com.ibm.db2.jcc.am.SqlSyntaxErrorException: Error opening socket", "DB2 JDBC exception"),
+            ("Sybase message: Incorrect syntax near 'x'.", "Sybase error"),
+            ("Dynamic SQL Error\nSQL error code = -104", "Firebird dynamic SQL error"),
+            ("org.h2.jdbc.JdbcSQLSyntaxErrorException: Syntax error in SQL statement", "H2 JDBC exception"),
+            ("java.sql.SQLException: ORA-00904: \"X\": invalid identifier", "Oracle ORA-00904"),
+            ("PDOException: SQLSTATE[42000]: Syntax error or access violation: 1064", "PDO database exception"),
+            ("SQLSTATE[42P01]: Undefined table: 7 ERROR: relation does not exist", "SQLSTATE database exception"),
+            ("Microsoft Jet database engine cannot find the input table 'Users'.", "MS Access Jet database error"),
+        ];
+        for (body, expected) in corpus {
+            assert_eq!(sql_error(body), Some(*expected), "corpus entry: {body}");
+        }
+    }
+
+    /// Benign pages that mention databases, SQL, or errors must not be
+    /// fingerprinted: this is the measured false-positive corpus (0 hits).
+    #[test] fn benign_corpus_produces_no_database_fingerprint() {
+        let benign = [
+            "Internal Server Error",
+            "Learn SQL syntax basics: SELECT, FROM, WHERE explained for beginners",
+            "PostgreSQL error codes documentation and how to handle them",
+            "SQLite error handling guide: best practices for your app",
+            "Oracle database licensing and support pricing",
+            "Our MySQL hosting plans include daily backups",
+            "Syntax error in your JSON payload at line 3",
+            "Access denied. You do not have permission to view this page.",
+            "The SQLSTATE value is a five-character code defined by the SQL standard",
+            "ORA- codes are documented in the Oracle error messages reference",
+            "HSQLDB is an embedded Java database; download the latest release",
+            "Search results for \"database error\" troubleshooting articles",
+            "404 Not Found: the requested page does not exist",
+            "Your cart is empty. Continue shopping for database books.",
+        ];
+        let hits: Vec<&&str> = benign.iter()
+            .filter(|body| sql_error(body).is_some())
+            .collect();
+        assert!(hits.is_empty(), "false positives: {hits:?}");
+    }
+
+    #[test] fn signature_table_is_lowercase_unique_and_specific_first() {
+        for (i, (sig, _)) in SQL_ERROR_SIGNATURES.iter().enumerate() {
+            assert!(!sig.is_empty() && *sig == sig.to_ascii_lowercase(), "signature {sig:?}");
+            assert_eq!(SQL_ERROR_SIGNATURES.iter().filter(|(s, _)| s == sig).count(), 1, "duplicate {sig:?}");
+            // If an earlier signature contains a later one, the specific label
+            // wins; the reverse order would shadow the specific entry.
+            for (later, _) in &SQL_ERROR_SIGNATURES[i + 1..] {
+                assert!(!(later.contains(sig) && later != sig),
+                    "generic {sig:?} shadows specific {later:?}");
+            }
+        }
+    }
+
+    #[test] fn pattern_fingerprints_require_full_code_shape() {
+        assert_eq!(sql_error("ORA-0093 short"), None);
+        assert_eq!(sql_error("ORA-ABCDE letters"), None);
+        assert_eq!(sql_error("SQLSTATE[42] short"), None);
+        assert_eq!(sql_error("SQLSTATE[420000] long"), None);
+        assert_eq!(sql_error("SQLSTATE[HY000] general error"), Some("SQLSTATE database exception"));
+        // Specific substring beats the generic SQLSTATE pattern.
+        assert_eq!(sql_error("SQLSTATE[42000]: You have an error in your SQL syntax"),
+            Some("MySQL syntax error"));
     }
 
 }

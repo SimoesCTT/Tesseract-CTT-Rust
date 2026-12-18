@@ -22,9 +22,14 @@ validation — never proof**.
 - GET and form-urlencoded POST; form `method` auto-detected unless
   `--method` overrides. Text/hidden inputs, checked checkbox/radio,
   textarea, and select controls parsed; disabled/submit/file skipped.
-- Reproducible baseline sampling, database-error fingerprinting,
+- Reproducible baseline sampling, database-error fingerprinting (54
+  phrase signatures plus ORA-NNNNN and SQLSTATE[XXXXX] patterns across
+  MySQL/MariaDB, PostgreSQL, SQLite, SQL Server/Access, Oracle, Sybase,
+  DB2, Informix, Firebird, H2, Derby, and HSQLDB, most-specific first),
   constant-marker UNION behaviour, and paired Boolean branch differentials
-  with repeat checks.
+  with repeat checks. Fingerprints are phrase-shaped, not bare product
+  names, and are measured against a benign-page corpus in tests so
+  documentation mentioning a database does not match.
 - Response normalization suppressing whitespace, script/style/comment
   noise, and exact probe reflection during differential comparison.
 - Scope host validation (`--authorize-host` must exactly match), no
@@ -65,7 +70,7 @@ Check `tesseract --help` for all options.
 - The 587 kHz value and CTT formulas are computational model
   constants/metadata from Americo's CTT model — evidence-fusion scoring,
   not claims of physical resonance or causal quantum effects.
-- Status: 0.6.1 is the first Cargo-verified release (40 tests). It is a
+- Status: 0.6.2 (44 tests; 0.6.1 was the first Cargo-verified release). It is a
   focused verification utility, not a sqlmap replacement: no extraction,
   no enumeration, single-host scope, first-form discovery only.
 

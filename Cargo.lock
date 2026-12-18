@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "tesseract-ctt"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "clap",
  "rand 0.8.8",
