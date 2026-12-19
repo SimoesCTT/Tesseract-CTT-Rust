@@ -1,5 +1,11 @@
 # Tesseract CTT
 
+
+<!-- payhip-funnel -->
+> **▶ Get Linux Tesseract ready to use:** [Buy on Payhip — instant download](https://payhip.com/b/25RIu?utm_source=github&utm_medium=readme&utm_campaign=Tesseract-CTT-Rust) · Support: amexsimoes@gmail.com
+> Prefer building from source? This repo has you covered — see the install/build docs below.
+<!-- /payhip-funnel -->
+
 ![Tesseract CTT](assets/banner.svg)
 
 [![CI](https://github.com/SimoesCTT/Tesseract-CTT-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/SimoesCTT/Tesseract-CTT-Rust/actions/workflows/ci.yml)
