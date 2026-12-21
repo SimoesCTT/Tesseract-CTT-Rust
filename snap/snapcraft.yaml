@@ -1,0 +1,28 @@
+name: tesseract-ctt
+base: core24
+version: '0.6.2'
+summary: Offline SQL injection pattern verifier written in Rust
+description: |
+  Tesseract CTT verifies SQL injection patterns offline: paste a
+  suspicious query from logs and it flags tautologies, comment
+  truncation, UNION patterns and encoding tricks. No live scanning,
+  no database contact.
+
+  Published by SimoesCTT under the Source-Available Licence 1.0.
+  Individual use is open; Linux distributions may not package or
+  redistribute it without prior written permission. This snap is
+  published by the author.
+
+  Source: https://github.com/SimoesCTT/Tesseract-CTT-Rust
+  Full product: https://payhip.com/b/25RIu
+grade: stable
+confinement: strict
+license: LicenseRef-SimoesCTT-Source-Available-1.0
+apps:
+  tesseract-ctt:
+    command: bin/tesseract
+    plugs: [home]
+parts:
+  tesseract-ctt:
+    plugin: rust
+    source: .
