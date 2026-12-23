@@ -41,7 +41,10 @@ validation — never proof**.
 - Scope host validation (`--authorize-host` must exactly match), no
   automatic redirects, rate limiting, bounded timeouts, optional
   isolated-lab TLS override.
-- JSON reporting, WAF indicator heuristics, and CTT evidence scoring —
+- JSON and SARIF 2.1.0 reporting (`--json` / `--sarif`, for CI and
+  code-scanning upload; SARIF results are `warning`/`review` candidates
+  with stable partial fingerprints and a query-stripped target URI),
+  WAF indicator heuristics, and CTT evidence scoring —
   faithful Rust ports of the original C convergence and amplification
   equations, included as per-finding and aggregate metrics.
 - CI-meaningful exit codes: `0` clean/inconclusive, `1` candidate
@@ -57,7 +60,7 @@ cargo build --release
 ./target/release/tesseract \
   --url 'http://127.0.0.1:3000/rest/products/search?q=1' \
   --authorize-host 127.0.0.1 \
-  --json tesseract-report.json
+  --json tesseract-report.json --sarif tesseract-report.sarif
 echo "exit: $?"   # 1 = candidate findings, 0 = inconclusive, 2 = error
 ```
 
@@ -76,7 +79,7 @@ Check `tesseract --help` for all options.
 - The 587 kHz value and CTT formulas are computational model
   constants/metadata from Americo's CTT model — evidence-fusion scoring,
   not claims of physical resonance or causal quantum effects.
-- Status: 0.6.2 (44 tests; 0.6.1 was the first Cargo-verified release). It is a
+- Status: 0.6.3 (49 tests; 0.6.1 was the first Cargo-verified release). It is a
   focused verification utility, not a sqlmap replacement: no extraction,
   no enumeration, single-host scope, first-form discovery only.
 

@@ -37,6 +37,9 @@ struct Args {
     /// Write structured JSON findings to this path.
     #[arg(long)]
     json: Option<String>,
+    /// Write a SARIF 2.1.0 report (for CI / code-scanning upload) to this path.
+    #[arg(long)]
+    sarif: Option<String>,
     /// Permit invalid TLS certificates (discouraged; use only in isolated labs).
     #[arg(long, default_value_t=false)]
     insecure_tls: bool,
@@ -578,6 +581,112 @@ fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
     if fields.is_empty() { None } else { Some((action,fields)) }
 }
 
+
+/// Stable SARIF rule catalogue. Findings are candidates for manual
+/// validation, so every result is level `warning` / kind `review` — never
+/// an error-level verdict. The technique strings produced by
+/// `run_parameter` map onto these ids by prefix; anything unrecognised
+/// falls back to the generic candidate rule rather than being dropped.
+const SARIF_RULES: &[(&str, &str, &str)] = &[
+    ("tesseract/error-based-sqli-candidate", "ErrorBasedSqliCandidate",
+     "Repeatable database error after a quote probe (candidate, manual validation required)"),
+    ("tesseract/union-based-sqli-candidate", "UnionBasedSqliCandidate",
+     "Benign constant UNION markers reflected in a repeatable changed response (candidate, manual validation required)"),
+    ("tesseract/boolean-based-sqli-candidate", "BooleanBasedSqliCandidate",
+     "Stable true/false Boolean branch differential (candidate, manual validation required)"),
+    ("tesseract/sqli-candidate", "SqliCandidate",
+     "SQL-injection verification candidate (manual validation required)"),
+];
+
+fn sarif_rule_index(technique: &str) -> usize {
+    if technique.starts_with("error-based") { 0 }
+    else if technique.starts_with("union-based") { 1 }
+    else if technique.starts_with("boolean-based") { 2 }
+    else { 3 }
+}
+
+/// FNV-1a fingerprint so code-scanning tools can deduplicate the same
+/// candidate across runs. Keyed on target/method/parameter/technique only:
+/// evidence wording and scores may change between versions without the
+/// finding looking new, and no probe payload or response body is included.
+fn sarif_fingerprint(report: &Report, finding: &Finding) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [&report.target, &format!("{:?}", report.method), &finding.parameter, &finding.technique] {
+        for byte in part.bytes().chain(std::iter::once(0u8)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// SARIF 2.1.0 rendering of the same report the JSON writer emits. The
+/// target URI is the query-stripped URL already stored on the report, so
+/// parameter values never leak into a code-scanning upload.
+fn sarif_report(report: &Report) -> serde_json::Value {
+    let rules: Vec<serde_json::Value> = SARIF_RULES.iter().map(|(id, name, text)| {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "shortDescription": { "text": text },
+            "fullDescription": { "text": format!("{text}. Tesseract CTT reports candidates only: a database error, marker reflection, or branch differential is evidence for manual validation, not proof of exploitable SQL injection.") },
+            "defaultConfiguration": { "level": "warning" },
+            "properties": { "tags": ["security", "sql-injection", "candidate"] }
+        })
+    }).collect();
+    let results: Vec<serde_json::Value> = report.findings.iter().map(|finding| {
+        let rule_index = sarif_rule_index(&finding.technique);
+        serde_json::json!({
+            "ruleId": SARIF_RULES[rule_index].0,
+            "ruleIndex": rule_index,
+            "level": "warning",
+            "kind": "review",
+            "message": { "text": format!(
+                "Candidate SQL injection in parameter '{}' via {} (confidence {:.2}): {}",
+                finding.parameter, finding.technique, finding.confidence, finding.evidence) },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": report.target }
+                },
+                "logicalLocations": [{ "name": finding.parameter, "kind": "parameter" }]
+            }],
+            "partialFingerprints": { "tesseract/v1": sarif_fingerprint(report, finding) },
+            "properties": {
+                "status": finding.status,
+                "parameter": finding.parameter,
+                "technique": finding.technique,
+                "confidence": finding.confidence,
+                "cttScore": finding.ctt_score,
+                "cttOriginalConvergence": finding.ctt_original_convergence
+            }
+        })
+    }).collect();
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": {
+                "name": report.tool,
+                "version": report.version,
+                "semanticVersion": report.version,
+                "informationUri": "https://github.com/SimoesCTT/Tesseract-CTT-Rust",
+                "rules": rules
+            } },
+            "invocations": [{
+                "executionSuccessful": true,
+                "properties": {
+                    "assessmentStatus": report.assessment_status,
+                    "parametersTested": report.parameters_tested,
+                    "requestsSent": report.requests_sent,
+                    "wafIndicators": report.waf_indicators,
+                    "note": report.note
+                }
+            }],
+            "results": results
+        }]
+    })
+}
+
 fn run() -> Result<i32,String> {
     let args = Args::parse();
     let url = Url::parse(&args.url).map_err(|e| format!("invalid URL: {e}"))?;
@@ -643,6 +752,11 @@ fn run() -> Result<i32,String> {
         std::fs::write(&path,serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?)
             .map_err(|e|format!("cannot write JSON report {path}: {e}"))?;
         println!("JSON report written: {path}");
+    }
+    if let Some(path) = args.sarif {
+        std::fs::write(&path,serde_json::to_vec_pretty(&sarif_report(&report)).map_err(|e|e.to_string())?)
+            .map_err(|e|format!("cannot write SARIF report {path}: {e}"))?;
+        println!("SARIF report written: {path}");
     }
     println!("Assessment status: {}", report.assessment_status);
     if report.findings.is_empty() { println!("No positive SQLi evidence from the enabled probes; assessment remains inconclusive."); }
@@ -862,4 +976,85 @@ mod tests {
             Some("MySQL syntax error"));
     }
 
+    fn test_finding(parameter: &str, technique: &str) -> Finding {
+        Finding {
+            status: "candidate".into(), parameter: parameter.into(),
+            technique: technique.into(), confidence: 0.78,
+            evidence: "branches separated and reproduced".into(),
+            ctt_score: 0.5, ctt_original_convergence: 0.25,
+            ctt_amplified_latency: 0.1, ctt_t_field: 0.2,
+        }
+    }
+    fn test_report(findings: Vec<Finding>) -> Report {
+        Report {
+            tool: "Tesseract CTT", version: env!("CARGO_PKG_VERSION"),
+            target: "http://127.0.0.1:3000/search".into(), method: Method::Get,
+            parameters_tested: vec!["q".into()], server_header: String::new(),
+            waf_indicators: vec![], findings, ctt_entropy_seed: 1,
+            ctt_resonance_level: 0.5, ctt_convergence_score: 0.0,
+            assessment_status: "candidate".into(), requests_sent: 9,
+            note: "candidates only",
+        }
+    }
+
+    #[test] fn sarif_envelope_and_empty_results() {
+        let sarif = sarif_report(&test_report(vec![]));
+        assert_eq!(sarif["version"], "2.1.0");
+        assert!(sarif["$schema"].as_str().unwrap().contains("sarif-2.1.0"));
+        let run = &sarif["runs"][0];
+        assert_eq!(run["tool"]["driver"]["name"], "Tesseract CTT");
+        assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), SARIF_RULES.len());
+        assert_eq!(run["results"].as_array().unwrap().len(), 0);
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+    }
+
+    #[test] fn sarif_finding_maps_to_rule_location_and_candidate_level() {
+        let report = test_report(vec![test_finding(
+            "q", "boolean-based (quoted-boolean, stable differential)")]);
+        let sarif = sarif_report(&report);
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(result["ruleId"], "tesseract/boolean-based-sqli-candidate");
+        let index = result["ruleIndex"].as_u64().unwrap() as usize;
+        assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][index]["id"], result["ruleId"]);
+        // Candidates are review warnings, never error-level verdicts.
+        assert_eq!(result["level"], "warning");
+        assert_eq!(result["kind"], "review");
+        assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "http://127.0.0.1:3000/search");
+        assert_eq!(result["locations"][0]["logicalLocations"][0]["name"], "q");
+        assert!(result["message"]["text"].as_str().unwrap().contains("confidence 0.78"));
+        assert_eq!(result["properties"]["confidence"], 0.78);
+    }
+
+    #[test] fn sarif_technique_prefixes_select_distinct_rules() {
+        assert_eq!(SARIF_RULES[sarif_rule_index(
+            "error-based (repeatable DB error after quote probe)")].0,
+            "tesseract/error-based-sqli-candidate");
+        assert_eq!(SARIF_RULES[sarif_rule_index(
+            "union-based (benign constant marker reflection)")].0,
+            "tesseract/union-based-sqli-candidate");
+        assert_eq!(SARIF_RULES[sarif_rule_index("something-new")].0,
+            "tesseract/sqli-candidate");
+    }
+
+    #[test] fn sarif_fingerprint_is_stable_and_parameter_specific() {
+        let a = test_report(vec![test_finding("q", "boolean-based (quoted-boolean, stable differential)")]);
+        let mut changed_evidence = test_finding("q", "boolean-based (quoted-boolean, stable differential)");
+        changed_evidence.evidence = "different wording".into();
+        changed_evidence.confidence = 0.1;
+        let b = test_report(vec![changed_evidence]);
+        let c = test_report(vec![test_finding("id", "boolean-based (quoted-boolean, stable differential)")]);
+        let fp = |r: &Report| sarif_report(r)["runs"][0]["results"][0]
+            ["partialFingerprints"]["tesseract/v1"].as_str().unwrap().to_string();
+        assert_eq!(fp(&a), fp(&b), "evidence/score changes must not look like a new finding");
+        assert_ne!(fp(&a), fp(&c));
+        assert_eq!(fp(&a).len(), 16);
+    }
+
+    #[test] fn sarif_output_round_trips_through_json_with_escaping() {
+        let report = test_report(vec![test_finding("q\"\\\n", "error-based (x)")]);
+        let text = serde_json::to_string(&sarif_report(&report)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["runs"][0]["results"][0]["properties"]["parameter"], "q\"\\\n");
+    }
 }

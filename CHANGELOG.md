@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.3 — SARIF report format
+
+- `--sarif <path>` writes a SARIF 2.1.0 report alongside (or instead of)
+  the JSON report, for CI gating and code-scanning upload (e.g. GitHub
+  code scanning). Error/union/Boolean techniques map to stable rule ids
+  (`tesseract/error-based-sqli-candidate`, `tesseract/union-based-sqli-candidate`,
+  `tesseract/boolean-based-sqli-candidate`, plus a generic fallback);
+  every result is level `warning`, kind `review`, because findings are
+  candidates for manual validation, never verdicts.
+- Results carry the query-stripped target URI (parameter values never
+  leak into an upload), the parameter as a logical location, confidence
+  and CTT metrics as properties, and an FNV-1a partial fingerprint keyed
+  on target/method/parameter/technique so the same candidate deduplicates
+  across runs even when evidence wording or scores change.
+- 49 tests (5 new SARIF tests: envelope/empty results, rule/location/
+  level mapping, technique-prefix rule selection, fingerprint stability,
+  JSON escaping round-trip). Exit codes unchanged.
+
 ## 0.6.2 — database-error fingerprint corpus
 
 - Database-error fingerprinting expanded from 15 substring signatures to

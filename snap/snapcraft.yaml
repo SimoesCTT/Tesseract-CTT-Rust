@@ -1,6 +1,6 @@
 name: tesseract-ctt
 base: core24
-version: '0.6.2'
+version: '0.6.3'
 summary: Offline SQL injection pattern verifier written in Rust
 description: |
   Tesseract CTT verifies SQL injection patterns offline: paste a
