@@ -28,6 +28,9 @@ validation — never proof**.
 - GET and form-urlencoded POST; form `method` auto-detected unless
   `--method` overrides. Text/hidden inputs, checked checkbox/radio,
   textarea, and select controls parsed; disabled/submit/file skipped.
+  Tag scanning is quote-aware (`>` inside attribute values), tag names
+  must match whole (`<formatting>` is not a form), and boolean
+  attributes count only as attribute names, not words inside values.
 - Reproducible baseline sampling, database-error fingerprinting (54
   phrase signatures plus ORA-NNNNN and SQLSTATE[XXXXX] patterns across
   MySQL/MariaDB, PostgreSQL, SQLite, SQL Server/Access, Oracle, Sybase,
@@ -79,7 +82,7 @@ Check `tesseract --help` for all options.
 - The 587 kHz value and CTT formulas are computational model
   constants/metadata from Americo's CTT model — evidence-fusion scoring,
   not claims of physical resonance or causal quantum effects.
-- Status: 0.6.3 (49 tests; 0.6.1 was the first Cargo-verified release). It is a
+- Status: 0.6.4 (54 tests; 0.6.1 was the first Cargo-verified release). It is a
   focused verification utility, not a sqlmap replacement: no extraction,
   no enumeration, single-host scope, first-form discovery only.
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.4 — form discovery robustness
+
+- HTML form discovery now scans tags quote-aware: a `>` inside a quoted
+  attribute value (`value="2 > 1"`, `title="a>b"` before the action) no
+  longer truncates the tag and loses the action, method, or field value.
+- Tag names must match whole: `<formatting>` is not a `<form>` and
+  `<inputx>` is not an input control (same for textarea/select/option).
+  Spaced close tags (`</form >`) are accepted, and discovery stops there.
+- Boolean attributes (`disabled`, `checked`, `selected`, `multiple`)
+  count only as attribute names: `value="not disabled"` no longer
+  disables a field and `data-note="checked"` no longer checks a box.
+  Disabled textarea/select controls are now skipped like disabled inputs.
+- Form action and field names are HTML-entity decoded, so
+  `action="/search?a=1&amp;b=2"` resolves as a browser would submit it.
+- 54 tests (5 new form-discovery tests: tag-name prefix collisions,
+  quoted `>`, boolean words inside values, disabled textarea/select,
+  spaced close tags).
+
 ## 0.6.3 — SARIF report format
 
 - `--sarif <path>` writes a SARIF 2.1.0 report alongside (or instead of)

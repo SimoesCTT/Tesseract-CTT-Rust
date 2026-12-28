@@ -465,18 +465,25 @@ fn run_parameter(runner: &mut Runner, url: &Url, method: Method, params: &[(Stri
 
 /// Small dependency-free HTML form reader: extracts the first form's action and
 /// enabled input controls. It intentionally does not execute page scripts.
-fn html_attr(tag: &str, wanted: &str) -> Option<String> {
-    let bytes = tag.as_bytes(); let mut i = 0usize;
+/// Parse a tag's attributes as (name, value) pairs; boolean attributes
+/// (disabled, checked, selected, ...) get `None`. Quoted values may contain
+/// `>` and whitespace, so callers must pass a quote-aware tag slice (see
+/// `html_tag_end`) rather than everything up to the first `>`.
+fn html_attrs(tag: &str) -> Vec<(String, Option<String>)> {
+    let bytes = tag.as_bytes(); let mut i = 0usize; let mut attrs = Vec::new();
+    // Skip `<`, an optional `/`, and the tag name itself.
+    while i < bytes.len() && (bytes[i] == b'<' || bytes[i] == b'/') { i += 1; }
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' { i += 1; }
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'<' || bytes[i] == b'>' || bytes[i] == b'/') { i += 1; }
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'>') { i += 1; }
         let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') { i += 1; }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.')) { i += 1; }
         if start == i { i += 1; continue; }
-        let key = &tag[start..i];
+        let key = tag[start..i].to_ascii_lowercase();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i >= bytes.len() || bytes[i] != b'=' { continue; }
+        if i >= bytes.len() || bytes[i] != b'=' { attrs.push((key, None)); continue; }
         i += 1; while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i >= bytes.len() { break; }
+        if i >= bytes.len() { attrs.push((key, Some(String::new()))); break; }
         let value = if bytes[i] == b'\'' || bytes[i] == b'"' {
             let q = bytes[i]; i += 1; let startv = i;
             while i < bytes.len() && bytes[i] != q { i += 1; }
@@ -485,14 +492,67 @@ fn html_attr(tag: &str, wanted: &str) -> Option<String> {
             let startv = i; while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' { i += 1; }
             tag[startv..i].to_string()
         };
-        if key.eq_ignore_ascii_case(wanted) { return Some(value); }
+        attrs.push((key, Some(value)));
+    }
+    attrs
+}
+fn html_attr(tag: &str, wanted: &str) -> Option<String> {
+    html_attrs(tag).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(wanted)).and_then(|(_, v)| v)
+}
+/// True only when `wanted` is present as an attribute name. A word inside a
+/// quoted value (`value="not disabled"`, `data-note="checked"`) must not
+/// count, which a whitespace token scan would get wrong.
+fn html_has_attr(tag: &str, wanted: &str) -> bool {
+    html_attrs(tag).iter().any(|(k, _)| k.eq_ignore_ascii_case(wanted))
+}
+/// Index just past the `>` closing the tag at `start`, ignoring `>` inside
+/// single- or double-quoted attribute values (`value="2 > 1"`).
+fn html_tag_end(body: &str, start: usize) -> usize {
+    let bytes = body.as_bytes(); let mut i = start; let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => { if bytes[i] == q { quote = None; } }
+            None => match bytes[i] {
+                b'\'' | b'"' => quote = Some(bytes[i]),
+                b'>' => return i + 1,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    body.len()
+}
+/// Find `<name` as a real tag: the byte after the name must end the tag
+/// name (whitespace, `/`, or `>`), so `<formatting>` is not a `<form>`
+/// and `<inputx>` is not an `<input>`. `lower` is the ASCII-lowercased
+/// body, whose byte offsets match the original.
+fn find_open_tag(lower: &str, name: &str, from: usize) -> Option<usize> {
+    let needle = format!("<{name}"); let bytes = lower.as_bytes(); let mut pos = from;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel; let after = start + needle.len();
+        if after >= bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' || bytes[after] == b'/' {
+            return Some(start);
+        }
+        pos = start + 1;
+    }
+    None
+}
+/// Find `</name` allowing whitespace before `>` (`</form >` is valid HTML).
+fn find_close_tag(lower: &str, name: &str, from: usize) -> Option<usize> {
+    let needle = format!("</{name}"); let bytes = lower.as_bytes(); let mut pos = from;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel; let after = start + needle.len();
+        if after >= bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' {
+            return Some(start);
+        }
+        pos = start + 1;
     }
     None
 }
 fn html_form_method(body: &str) -> Option<Method> {
     let lower = body.to_ascii_lowercase();
-    let fs = lower.find("<form")?;
-    let fe = lower[fs..].find('>')? + fs + 1;
+    let fs = find_open_tag(&lower, "form", 0)?;
+    let fe = html_tag_end(body, fs);
     let value = html_attr(&body[fs..fe], "method").unwrap_or_else(|| "get".into());
     match value.trim().to_ascii_lowercase().as_str() {
         "post" => Some(Method::Post),
@@ -506,22 +566,21 @@ fn decode_html_entities(value: &str) -> String {
 }
 fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
     let lower = body.to_ascii_lowercase();
-    let fs = lower.find("<form")?; let fe = lower[fs..].find('>')? + fs + 1;
+    let fs = find_open_tag(&lower, "form", 0)?; let fe = html_tag_end(body, fs);
     let form_tag = &body[fs..fe];
-    let action = html_attr(form_tag, "action").unwrap_or_default();
-    let form_end = lower[fe..].find("</form>").map(|x| x + fe).unwrap_or(body.len());
+    let action = decode_html_entities(&html_attr(form_tag, "action").unwrap_or_default());
+    let form_end = find_close_tag(&lower, "form", fe).unwrap_or(body.len());
     let section = &body[fe..form_end]; let low_section = section.to_ascii_lowercase();
     let mut fields = Vec::new(); let mut pos = 0usize;
-    while let Some(rel) = low_section[pos..].find("<input") {
-        let start = pos + rel; let end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+    while let Some(start) = find_open_tag(&low_section, "input", pos) {
+        let end = html_tag_end(section, start);
         let tag = &section[start..end]; pos = end;
-        if tag.to_ascii_lowercase().split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|a| a == "disabled") { continue; }
-        let Some(name) = html_attr(tag,"name") else { continue; };
+        if html_has_attr(tag, "disabled") { continue; }
+        let Some(name) = html_attr(tag,"name").map(|n| decode_html_entities(&n)) else { continue; };
         if name.is_empty() || name.len() > 256 { continue; }
         let typ = html_attr(tag,"type").unwrap_or_else(||"text".into()).to_ascii_lowercase();
         if typ == "submit" || typ == "button" || typ == "reset" || typ == "file" || typ == "image" { continue; }
-        let tag_tokens = tag.to_ascii_lowercase();
-        let has_checked = tag_tokens.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|a| a == "checked");
+        let has_checked = html_has_attr(tag, "checked");
         if (typ == "checkbox" || typ == "radio") && !has_checked { continue; }
         let raw_value = html_attr(tag,"value").unwrap_or_else(|| if typ == "checkbox" { "on".into() } else { String::new() });
         let value = decode_html_entities(&raw_value);
@@ -529,54 +588,52 @@ fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
     }
     // Textareas are successful controls and can carry user-provided values.
     pos = 0;
-    while let Some(rel) = low_section[pos..].find("<textarea") {
-        let start = pos + rel;
-        let tag_end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+    while let Some(start) = find_open_tag(&low_section, "textarea", pos) {
+        let tag_end = html_tag_end(section, start);
         let tag = &section[start..tag_end];
         pos = tag_end;
-        let close = low_section[pos..].find("</textarea>").map(|x| x + pos).unwrap_or(section.len());
-        let Some(name) = html_attr(tag, "name") else { pos = close.saturating_add(11); continue; };
-        if !name.is_empty() && name.len() <= 256 {
-            fields.push((name, decode_html_entities(section[pos..close].trim())));
+        let close = find_close_tag(&low_section, "textarea", pos).unwrap_or(section.len());
+        let name = html_attr(tag, "name").map(|n| decode_html_entities(&n));
+        if let Some(name) = name {
+            if !html_has_attr(tag, "disabled") && !name.is_empty() && name.len() <= 256 {
+                fields.push((name, decode_html_entities(section[pos..close].trim())));
+            }
         }
-        pos = close.saturating_add(11).min(section.len());
+        pos = html_tag_end(section, close);
     }
     // Selects: use selected option, or the first option when none is marked selected.
     pos = 0;
-    while let Some(rel) = low_section[pos..].find("<select") {
-        let start = pos + rel;
-        let tag_end = low_section[start..].find('>').map(|x| x + start + 1).unwrap_or(section.len());
+    while let Some(start) = find_open_tag(&low_section, "select", pos) {
+        let tag_end = html_tag_end(section, start);
         let tag = &section[start..tag_end];
         pos = tag_end;
-        let close = low_section[pos..].find("</select>").map(|x| x + pos).unwrap_or(section.len());
-        let Some(name) = html_attr(tag, "name") else { pos = close.saturating_add(9); continue; };
-        if !name.is_empty() && name.len() <= 256 {
+        let close = find_close_tag(&low_section, "select", pos).unwrap_or(section.len());
+        let Some(name) = html_attr(tag, "name").map(|n| decode_html_entities(&n)) else { pos = html_tag_end(section, close); continue; };
+        if !html_has_attr(tag, "disabled") && !name.is_empty() && name.len() <= 256 {
             let options = &section[pos..close];
             let lower_options = options.to_ascii_lowercase();
             let mut option_pos = 0usize;
-            let is_multiple = tag.to_ascii_lowercase().split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "multiple");
+            let is_multiple = html_has_attr(tag, "multiple");
             let mut first_value: Option<String> = None;
             let mut selected_values: Vec<String> = Vec::new();
-            while let Some(option_rel) = lower_options[option_pos..].find("<option") {
-                let option_start = option_pos + option_rel;
-                let option_tag_end = lower_options[option_start..].find('>').map(|x| x + option_start + 1).unwrap_or(options.len());
+            while let Some(option_start) = find_open_tag(&lower_options, "option", option_pos) {
+                let option_tag_end = html_tag_end(options, option_start);
                 let option_tag = &options[option_start..option_tag_end];
-                let option_close = lower_options[option_tag_end..].find("</option>").map(|x| x + option_tag_end).unwrap_or(options.len());
+                let option_close = find_close_tag(&lower_options, "option", option_tag_end).unwrap_or(options.len());
                 let option_text = options[option_tag_end..option_close].trim();
                 let value = decode_html_entities(&html_attr(option_tag, "value").unwrap_or_else(|| option_text.to_string()));
                 if first_value.is_none() { first_value = Some(value.clone()); }
-                let option_attrs = option_tag.to_ascii_lowercase();
-                let selected = option_attrs.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "selected");
-                let disabled = option_attrs.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '/' || c == '>').any(|x| x == "disabled");
+                let selected = html_has_attr(option_tag, "selected");
+                let disabled = html_has_attr(option_tag, "disabled");
                 if selected && !disabled { selected_values.push(value); }
-                option_pos = option_close.saturating_add(9).min(options.len());
+                option_pos = html_tag_end(options, option_close);
                 if option_pos >= options.len() { break; }
             }
             if selected_values.is_empty() { if let Some(value) = first_value { fields.push((name, value)); } }
             else if is_multiple { for value in selected_values { fields.push((name.clone(), value)); } }
             else if let Some(value) = selected_values.into_iter().next() { fields.push((name, value)); }
         }
-        pos = close.saturating_add(9).min(section.len());
+        pos = html_tag_end(section, close);
     }
     if fields.is_empty() { None } else { Some((action,fields)) }
 }
@@ -792,6 +849,44 @@ mod tests {
         let (_, fields) = first_html_form(html).unwrap();
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].0, "active");
+    }
+    #[test] fn form_discovery_ignores_tag_name_prefix_collisions() {
+        // <formatting> is not a form and <inputx> is not an input control.
+        let html = r#"<formatting><inputx name="fake"></formatting><form action="/real"><inputx name="also_fake"><input name="q" value="1"></form>"#;
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/real");
+        assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
+        assert_eq!(html_form_method("<formatting method='post'></formatting>"), None);
+    }
+    #[test] fn form_discovery_handles_gt_inside_quoted_attribute_values() {
+        let html = r#"<form title="2 > 1" action="/search?a=1&amp;b=2" method="post"><input name="q" value="a>b"><input name='r' value='x>y'><textarea name="note" data-hint="a>b">hi</textarea><select name="kind"><option value="a>b" selected>A</option></select></form>"#;
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/search?a=1&b=2");
+        assert_eq!(html_form_method(html), Some(Method::Post));
+        assert!(fields.contains(&("q".to_string(), "a>b".to_string())));
+        assert!(fields.contains(&("r".to_string(), "x>y".to_string())));
+        assert!(fields.contains(&("note".to_string(), "hi".to_string())));
+        assert!(fields.contains(&("kind".to_string(), "a>b".to_string())));
+    }
+    #[test] fn boolean_attribute_words_inside_values_do_not_count() {
+        // "disabled"/"checked"/"selected" inside quoted values are data,
+        // not attributes: the text field stays enabled, the checkbox stays
+        // unchecked, and the select falls back to its first option.
+        let html = r#"<form><input name="q" value="not disabled"><input type="checkbox" name="c" data-note="checked" value="yes"><select name="s" data-note="multiple"><option value="a" data-note="selected">A</option><option value="b">B</option></select></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert!(fields.contains(&("q".to_string(), "not disabled".to_string())));
+        assert!(!fields.iter().any(|(n, _)| n == "c"));
+        assert!(fields.contains(&("s".to_string(), "a".to_string())));
+    }
+    #[test] fn form_discovery_skips_disabled_textarea_and_select() {
+        let html = r#"<form><textarea name="off" disabled>x</textarea><select name="also_off" disabled><option value="a">A</option></select><input name="q"></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert_eq!(fields, vec![("q".to_string(), String::new())]);
+    }
+    #[test] fn form_discovery_accepts_spaced_close_tags_and_stops_there() {
+        let html = r#"<form action="/a"><input name="q" value="1"></form ><input name="outside" value="2">"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
     }
     #[test] fn detects_known_sql_signature(){assert_eq!(sql_error("SQL syntax error near"),Some("SQL syntax error"));}
     #[test] fn detects_juice_shop_sqlite_error_signature(){assert_eq!(sql_error("<h2>500 SequelizeDatabaseError: SQLITE_ERROR: near \"%\": syntax error</h2>"),Some("SQLite SQLITE_ERROR database exception"));}
