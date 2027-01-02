@@ -549,7 +549,101 @@ fn find_close_tag(lower: &str, name: &str, from: usize) -> Option<usize> {
     }
     None
 }
+/// Blank out regions that are not markup a browser would submit: HTML
+/// comments, `<script>`/`<style>` element contents (form-shaped strings in
+/// JS/CSS are data, not controls), and `<template>` contents (inert until
+/// cloned by script, which discovery does not run). A commented-out or
+/// script-embedded `<form>` must not be discovered ahead of the real one,
+/// and commented-out inputs inside a real form must not be probed.
+/// The result has the same byte length as the input (masked bytes become
+/// spaces, newlines kept), so offsets still line up. Tag scanning is
+/// quote-aware, so `<!--` inside a quoted attribute value masks nothing,
+/// and `<textarea>`/`<title>` contents (RCDATA, where tags are literal
+/// text) are left untouched so a textarea's value survives verbatim.
+fn mask_non_markup(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut masked = body.as_bytes().to_vec();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = lower[pos..].find('<') else { break };
+        let start = pos + rel;
+        // Region to blank, if this `<` opens a non-markup region.
+        let region_end = if lower[start..].starts_with("<!--") {
+            Some(match lower[start + 4..].find("-->") {
+                Some(end) => start + 4 + end + 3,
+                None => bytes.len(),
+            })
+        } else if ["script", "style"].iter().any(|name| {
+            find_open_tag(&lower, name, start) == Some(start)
+        }) {
+            let name = if find_open_tag(&lower, "script", start) == Some(start) { "script" } else { "style" };
+            let content = html_tag_end(body, start);
+            Some(match find_close_tag(&lower, name, content) {
+                Some(close) => html_tag_end(body, close),
+                None => bytes.len(),
+            })
+        } else if find_open_tag(&lower, "template", start) == Some(start) {
+            // Templates nest; blank through the matching close tag.
+            let mut depth = 1usize;
+            let mut scan = html_tag_end(body, start);
+            let mut end = bytes.len();
+            while depth > 0 {
+                let next_open = find_open_tag(&lower, "template", scan);
+                let next_close = find_close_tag(&lower, "template", scan);
+                match (next_open, next_close) {
+                    (Some(open), Some(close)) if open < close => {
+                        depth += 1;
+                        scan = html_tag_end(body, open);
+                    }
+                    (_, Some(close)) => {
+                        depth -= 1;
+                        scan = html_tag_end(body, close);
+                        if depth == 0 { end = scan; }
+                    }
+                    _ => break,
+                }
+            }
+            Some(end)
+        } else {
+            None
+        };
+        if let Some(end) = region_end {
+            for byte in &mut masked[start..end] {
+                if *byte != b'\n' && *byte != b'\r' { *byte = b' '; }
+            }
+            pos = end;
+            continue;
+        }
+        // RCDATA: tags inside textarea/title are literal text; skip the
+        // whole element so its content is neither masked nor mistaken
+        // for controls by this scan.
+        if let Some(name) = ["textarea", "title"].iter()
+            .find(|name| find_open_tag(&lower, name, start) == Some(start))
+        {
+            let content = html_tag_end(body, start);
+            pos = match find_close_tag(&lower, name, content) {
+                Some(close) => html_tag_end(body, close),
+                None => bytes.len(),
+            };
+            continue;
+        }
+        // Ordinary tag (or stray `<` in text): skip it quote-aware so a
+        // `<script>`/`<!--` inside a quoted attribute value is data.
+        let next = bytes.get(start + 1).copied().unwrap_or(b' ');
+        pos = if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?') {
+            html_tag_end(body, start)
+        } else {
+            start + 1
+        };
+    }
+    // Masked bytes are ASCII spaces; untouched bytes are the original
+    // UTF-8, so the result is always valid UTF-8.
+    String::from_utf8(masked).unwrap_or_else(|_| body.to_string())
+}
 fn html_form_method(body: &str) -> Option<Method> {
+    let masked = mask_non_markup(body);
+    let body = &masked;
     let lower = body.to_ascii_lowercase();
     let fs = find_open_tag(&lower, "form", 0)?;
     let fe = html_tag_end(body, fs);
@@ -565,15 +659,34 @@ fn decode_html_entities(value: &str) -> String {
         .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
+    let masked = mask_non_markup(body);
+    let body = &masked;
     let lower = body.to_ascii_lowercase();
     let fs = find_open_tag(&lower, "form", 0)?; let fe = html_tag_end(body, fs);
     let form_tag = &body[fs..fe];
     let action = decode_html_entities(&html_attr(form_tag, "action").unwrap_or_default());
     let form_end = find_close_tag(&lower, "form", fe).unwrap_or(body.len());
     let section = &body[fe..form_end]; let low_section = section.to_ascii_lowercase();
+    // Textarea contents are literal text: an `<input>`/`<select>` spelled
+    // inside a textarea's value is data, not a control.
+    let mut textarea_ranges: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut scan = 0usize;
+        while let Some(start) = find_open_tag(&low_section, "textarea", scan) {
+            let content = html_tag_end(section, start);
+            let end = match find_close_tag(&low_section, "textarea", content) {
+                Some(close) => html_tag_end(section, close),
+                None => section.len(),
+            };
+            textarea_ranges.push((start, end));
+            scan = end;
+        }
+    }
+    let in_textarea = |at: usize| textarea_ranges.iter().any(|(a, b)| at >= *a && at < *b);
     let mut fields = Vec::new(); let mut pos = 0usize;
     while let Some(start) = find_open_tag(&low_section, "input", pos) {
         let end = html_tag_end(section, start);
+        if in_textarea(start) { pos = end; continue; }
         let tag = &section[start..end]; pos = end;
         if html_has_attr(tag, "disabled") { continue; }
         let Some(name) = html_attr(tag,"name").map(|n| decode_html_entities(&n)) else { continue; };
@@ -605,6 +718,7 @@ fn first_html_form(body: &str) -> Option<(String, Vec<(String,String)>)> {
     pos = 0;
     while let Some(start) = find_open_tag(&low_section, "select", pos) {
         let tag_end = html_tag_end(section, start);
+        if in_textarea(start) { pos = tag_end; continue; }
         let tag = &section[start..tag_end];
         pos = tag_end;
         let close = find_close_tag(&low_section, "select", pos).unwrap_or(section.len());
@@ -887,6 +1001,47 @@ mod tests {
         let html = r#"<form action="/a"><input name="q" value="1"></form ><input name="outside" value="2">"#;
         let (_, fields) = first_html_form(html).unwrap();
         assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
+    }
+#[test] fn form_discovery_ignores_commented_out_forms_and_inputs() {
+        let html = r#"<!-- <form action="/old" method="post"><input name="ghost"></form> --><form action="/real"><input name="q" value="1"><!-- <input name="also_ghost"> --></form>"#;
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/real");
+        assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
+        assert_eq!(html_form_method(html), Some(Method::Get));
+    }
+    #[test] fn form_discovery_ignores_script_style_and_template_forms() {
+        let html = r#"<script>var t = "<form action='/js'><input name='js_ghost'></form>";</script><style>/* <form action="/css"> */</style><template><form action="/tpl"><input name="tpl_ghost"></form></template><form action="/real" method="post"><script>var x = "<input name='inner_ghost'>";</script><input name="q" value="1"></form>"#;
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/real");
+        assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
+        assert_eq!(html_form_method(html), Some(Method::Post));
+    }
+    #[test] fn form_discovery_unterminated_non_markup_swallows_the_rest() {
+        // An unterminated comment/script makes everything after it
+        // non-markup, exactly as a browser parses it.
+        assert_eq!(first_html_form("<!-- <form action='/x'><input name='q'></form>"), None);
+        assert_eq!(first_html_form("<script>var t = '<form><input name=q>';"), None);
+        let html = "<form action='/real'><input name='q' value='1'></form><!-- trailing";
+        let (action, fields) = first_html_form(html).unwrap();
+        assert_eq!(action, "/real");
+        assert_eq!(fields, vec![("q".to_string(), "1".to_string())]);
+    }
+    #[test] fn form_discovery_treats_textarea_content_as_literal_text() {
+        // Tags spelled inside a textarea value are its value, not
+        // controls, and comment/script spellings there are not masked.
+        let html = r#"<form action="/real"><textarea name="note"><input name="fake"><!-- keep --></textarea><input name="q" value="1"></form>"#;
+        let (_, fields) = first_html_form(html).unwrap();
+        assert!(fields.contains(&("note".to_string(), r#"<input name="fake"><!-- keep -->"#.to_string())));
+        assert!(fields.contains(&("q".to_string(), "1".to_string())));
+        assert!(!fields.iter().any(|(n, _)| n == "fake"));
+    }
+    #[test] fn mask_non_markup_preserves_length_and_attribute_values() {
+        let html = "<div title=\"<!-- not a comment -->\">caf\u{e9}</div><script>'<form>'</script><form action='/real'><input name='q'></form>";
+        let masked = mask_non_markup(html);
+        assert_eq!(masked.len(), html.len());
+        assert!(masked.contains("<!-- not a comment -->"));
+        let (action, _) = first_html_form(html).unwrap();
+        assert_eq!(action, "/real");
     }
     #[test] fn detects_known_sql_signature(){assert_eq!(sql_error("SQL syntax error near"),Some("SQL syntax error"));}
     #[test] fn detects_juice_shop_sqlite_error_signature(){assert_eq!(sql_error("<h2>500 SequelizeDatabaseError: SQLITE_ERROR: near \"%\": syntax error</h2>"),Some("SQLite SQLITE_ERROR database exception"));}

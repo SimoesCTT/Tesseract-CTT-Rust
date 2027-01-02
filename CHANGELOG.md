@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.5 — non-markup form discovery
+
+- Form discovery now blanks regions that are not markup a browser would
+  submit before scanning: HTML comments, `<script>`/`<style>` contents,
+  and `<template>` contents (inert until cloned by script, which
+  discovery does not run; nested templates handled). A commented-out or
+  JS-string `<form>` ahead of the real one is no longer discovered, and
+  commented-out inputs inside a real form are no longer probed.
+  Unterminated comments/scripts swallow the rest of the page, as a
+  browser parses them.
+- Masking is quote-aware (`<!--` inside a quoted attribute value masks
+  nothing) and preserves byte length/offsets. `<textarea>`/`<title>`
+  contents are literal text: a textarea's value survives verbatim, and
+  an `<input>`/`<select>` spelled inside it is data, not a control.
+- 59 tests (5 new: commented-out forms/inputs, script/style/template
+  forms, unterminated non-markup, textarea literal text, mask length and
+  attribute-value preservation).
+
 ## 0.6.4 — form discovery robustness
 
 - HTML form discovery now scans tags quote-aware: a `>` inside a quoted
